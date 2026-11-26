@@ -58,6 +58,7 @@ except ImportError:
 BASE_URL = "https://fuligirl.top"
 # 可靠的图片CDN列表，程序会自动尝试
 TG_URLS = [
+    "https://teleimgs.pages.dev/file",
     "https://teleimgs.netlib.re/file",
     "https://telegraph-image.pages.dev/file",
     "https://im.gurl.eu.org/file"
