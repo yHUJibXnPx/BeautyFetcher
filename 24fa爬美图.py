@@ -70,13 +70,9 @@ except ImportError:
 
 # -------- 默认配置 --------
 BASE_URLS = [
-    "https://www.24fa.com/",
-    "https://www.24ta.cc/",
-    "https://www.24faa.cc/",
-    "https://www.24me.cc/",
-    "https://www.24ii.cc/",
-    "https://www.24ok.cc/",
+    "https://www.24sn.cc/",
 ]
+ACTIVE_BASE_URL = BASE_URLS[0]
 ALBUM_CATEGORY_PATH = "c49.aspx"
 DEFAULT_SAVE_DIR = "美女图集"
 DEFAULT_RETRIES = 5
@@ -92,7 +88,7 @@ DEFAULT_POOL_SIZE = 64
 # !!! (新增) FlareSolverr 配置：只用来"借"一次浏览器过 Cloudflare 拿 Cookie，
 # 不是每个请求都走它，所以不会拖慢整体抓取速度。
 USE_FLARESOLVERR = False                                # 改成 False 即可完全关闭，恢复原始行为
-FLARESOLVERR_URL = "http://192.168.255.250:8191/v1"   # 注意必须带 /v1
+FLARESOLVERR_URL = "http://192.168.255.252:8191/v1"   # 注意必须带 /v1
 FLARESOLVERR_MAX_TIMEOUT = 60000                       # 传给 FlareSolverr 浏览器等待上限(ms)
 
 # -------- 日志设置 --------
@@ -206,7 +202,7 @@ def request_text(session: requests.Session, url: str, retries: int, timeout: int
     r: Optional[requests.Response] = None
     for attempt in range(1, retries + 1):
         try:
-            url = urljoin(BASE_URLS[0], url)  # 确保给 session.get 和 FlareSolverr 的是一条完整 URL
+            url = urljoin(ACTIVE_BASE_URL, url)  # 确保给 session.get 和 FlareSolverr 的是一条完整 URL
             r = session.get(url, timeout=timeout)
 
             # (新增) 疑似被 Cloudflare 拦截：先用 FlareSolverr 刷新 Cookie 再重试
@@ -240,7 +236,7 @@ def request_binary(session: requests.Session, url: str, retries: int, timeout: i
     r: Optional[requests.Response] = None  # 修复 UnboundLocalError
     for attempt in range(1, retries + 1):
         try:
-            url = urljoin(BASE_URLS[0], url)  # 确保给 session.get 和 FlareSolverr 的是一条完整 URL
+            url = urljoin(ACTIVE_BASE_URL, url)  # 确保给 session.get 和 FlareSolverr 的是一条完整 URL
             # 关键修复：加入 headers=headers 传递
             r = session.get(url, timeout=timeout, stream=True, headers=headers, verify=False)
             
@@ -520,8 +516,14 @@ def main():
     args = parser.parse_args()
     session = make_session()
     base_url = find_active_base_url(session, BASE_URLS, args.timeout)
-    if not base_url: return
-
+    if base_url:
+        global ACTIVE_BASE_URL
+        ACTIVE_BASE_URL = base_url
+        session.headers.update({"Referer": base_url})
+    if not base_url:
+        logging.critical("所有备用域名均不可用，退出。")
+        return
+    
     # --- 新增：FlareSolverr 初始握手 ---
     if USE_FLARESOLVERR:
         logging.info("正在通过 FlareSolverr 获取 Cloudflare 通行 Cookie...")

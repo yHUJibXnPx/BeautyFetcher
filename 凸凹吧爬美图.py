@@ -58,9 +58,12 @@ except ImportError:
 # ======================================================================
 
 BASE_URLS = [
+    "https://www.myao.cc/",
+    "https://www.24ta.cc/",
     "https://www.24ao.cc/",
     "https://www.nnao.cc/",
 ]
+ACTIVE_BASE_URL = BASE_URLS[0]
 
 # 分类路径（对应文件分析中的 5 个栏目）：
 #   最新:    Articles
@@ -75,6 +78,7 @@ CATEGORY_MAP = {
     2: ("凸凹图", "Articles/Categories/2"),
     3: ("靓人体", "Articles/Categories/3"),
     4: ("写真集", "Articles/Categories/4"),
+    5: ("写真", "Articles/Categories/13"),
 }
 
 DEFAULT_CATEGORY = 0  # 默认爬取 0: 最新
@@ -92,7 +96,7 @@ DEFAULT_POOL_SIZE         = 64
 # !!! (新增) FlareSolverr 配置：只用来"借"一次浏览器过 Cloudflare 拿 Cookie，
 # 不是每个请求都走它，所以不会拖慢整体抓取速度。
 USE_FLARESOLVERR = False                                # 改成 False 即可完全关闭，恢复原始行为
-FLARESOLVERR_URL = "http://192.168.255.250:8191/v1"   # 注意必须带 /v1
+FLARESOLVERR_URL = "http://192.168.255.252:8191/v1"   # 注意必须带 /v1
 FLARESOLVERR_MAX_TIMEOUT = 60000                       # 传给 FlareSolverr 浏览器等待上限(ms)
 
 # ======================================================================
@@ -226,7 +230,7 @@ def request_text(session: requests.Session,
     r: Optional[requests.Response] = None
     for attempt in range(1, retries + 1):
         try:
-            url = urljoin(BASE_URLS[0], url)  # 确保给 session.get 和 FlareSolverr 的是一条完整 URL
+            url = urljoin(ACTIVE_BASE_URL, url)  # 确保给 session.get 和 FlareSolverr 的是一条完整 URL
             r = session.get(url, timeout=timeout, verify=False)
 
             # (新增) 疑似被 Cloudflare 拦截：先用 FlareSolverr 刷新 Cookie 再重试
@@ -263,7 +267,7 @@ def request_binary(session: requests.Session, url: str, retries: int, timeout: i
     r: Optional[requests.Response] = None  # 修复 UnboundLocalError
     for attempt in range(1, retries + 1):
         try:
-            url = urljoin(BASE_URLS[0], url)  # 确保给 session.get 和 FlareSolverr 的是一条完整 URL
+            url = urljoin(ACTIVE_BASE_URL, url)  # 确保给 session.get 和 FlareSolverr 的是一条完整 URL
             # 关键修复：加入 headers=headers 传递
             r = session.get(url, timeout=timeout, stream=True, headers=headers, verify=False)
             
@@ -295,6 +299,41 @@ def request_binary(session: requests.Session, url: str, retries: int, timeout: i
 # ======================================================================
 # 文件工具
 # ======================================================================
+
+FILES_PATH_RE = re.compile(r"^/Files/.+\.(?:webp|jpe?g|png|gif)$", re.I)
+ASHX_RE = re.compile(r"^/[A-Za-z]+\.ashx/([^.]+)\.", re.I)
+
+
+def _b64_to_text(s: str) -> str:
+    s = s.strip().replace("-", "+").replace("_", "/")
+    s += "=" * (-len(s) % 4)
+    return base64.b64decode(s).decode("utf-8")
+
+
+def build_candidates(path: str, base_url: str) -> List[str]:
+    """优先返回内层 /Files/... 直链；解不出来才返回原 .ashx 地址。"""
+    m = ASHX_RE.match(path)
+    if m:
+        try:
+            inner = _b64_to_text(m.group(1))
+            if FILES_PATH_RE.match(inner):
+                return [urljoin(base_url, inner)]
+                # 以后想加备用
+                #return [urljoin(base_url, inner), urljoin(base_url, path)]
+        except Exception as e:
+            logging.debug("内层解码失败 %s: %s", path[:40], e)
+    return [urljoin(base_url, path)]
+
+
+def looks_like_image(data: bytes) -> bool:
+    """简单的文件头检查，防止把错误页当图片保存。"""
+    if data[:3] == b"\xff\xd8\xff":
+        return True
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return True
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return True
+    return data[:4] == b"RIFF" and data[8:12] == b"WEBP"
 
 def sanitize_filename(name: str, maxlen: int = 150) -> str:
     """清洗文件名/文件夹名。"""
@@ -420,35 +459,41 @@ def parse_albums_on_listing_page(html: str,
     logging.debug("列表页找到 %d 个专辑链接", len(albums))
     return albums
 
-def parse_images_from_imgdata(html: str, base_url: str) -> Set[str]:
-    """
-    从隐藏字段 <input id="imgData"> 中解码图片URL。
-    该字段存储 Base64(图片路径) 的管道符分隔列表。
-    """
+def parse_images_from_imgdata(html: str, base_url: str) -> List[List[str]]:
+    """返回 [候选地址列表, ...]，保序、去重。"""
     soup = BeautifulSoup(html, "html.parser")
-    image_urls: Set[str] = set()
+    items: List[List[str]] = []
+    seen: Set[str] = set()
+    samples: List[str] = []
 
-    imgdata_input = soup.find("input", {"id": "imgData"})
-    if not imgdata_input:
-        logging.debug("未找到 imgData 字段")
-        return image_urls
+    def add(path: str) -> None:
+        cands = build_candidates(path, base_url)
+        if cands[0] not in seen:
+            seen.add(cands[0])
+            items.append(cands)
 
-    raw_value = imgdata_input.get("value", "").strip()
-    if not raw_value:
-        return image_urls
-
-    for b64_part in raw_value.split("|"):
-        b64_part = b64_part.strip()
-        if not b64_part:
+    inp = soup.find("input", {"id": "imgData"})
+    raw = (inp.get("value", "") if inp else "").strip()
+    for part in raw.split("|"):
+        if not part.strip():
             continue
         try:
-            decoded = base64.b64decode(b64_part).decode("utf-8")
-            if "/loadimage.ashx/" in decoded.lower():
-                image_urls.add(urljoin(base_url, decoded))
+            decoded = _b64_to_text(part)
         except Exception as e:
-            logging.debug("imgData 解码失败: %s — %s", b64_part[:20], e)
+            logging.debug("imgData 解码失败: %s — %s", part[:20], e)
+            continue
+        if len(samples) < 2:
+            samples.append(decoded)
+        if ASHX_RE.match(decoded) or FILES_PATH_RE.match(decoded):
+            add(decoded)
 
-    return image_urls
+    if not items:
+        for img in soup.select("#pageContainer img[src]"):
+            add(urlparse(img["src"]).path)
+
+    if not items:
+        logging.warning("没有解析到图片，imgData 样本: %s", samples)
+    return items
 
 def build_list_page_url(base_category_url: str, page: int) -> str:
     """
@@ -466,39 +511,39 @@ def build_list_page_url(base_category_url: str, page: int) -> str:
 # ======================================================================
 
 def download_single_image(session: requests.Session,
-                          url: str,
+                          candidates: List[str],
                           album_dir: str,
                           args: argparse.Namespace,
                           current_index: int,
                           total_images: int,
                           album_url: str) -> str:
-    filename = image_filename_from_url(url)
+    filename = image_filename_from_url(candidates[0])
     dest_path = os.path.join(album_dir, filename)
     prefix = f"({current_index}/{total_images})"
 
     if os.path.exists(dest_path) and is_image_valid_file(dest_path, args):
         return "skipped"
 
-    # --- 修复：Referer 使用当前专辑的 URL，而不是 base_url ---
     img_headers = {
-        "Referer": album_url, 
+        "Referer": album_url,
         "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
-    
-    data = request_binary(session, url, args.retries, args.timeout, headers=img_headers)
-    if not data:
-        logging.warning("%s 下载失败(无数据): %s", prefix, url)
+
+    for url in candidates:
+        data = request_binary(session, url, args.retries, args.timeout, headers=img_headers)
+        if not data:
+            logging.warning("%s 下载失败(无数据): %s", prefix, url)
+            continue
+        if not looks_like_image(data) or not is_image_valid_bytes(data, args):
+            logging.warning("%s 内容校验失败(非图片): %s", prefix, url)
+            continue
+        if save_bytes_atomic(dest_path, data):
+            logging.info("%s 成功: %s", prefix, filename)
+            time.sleep(args.image_sleep + random.random() * 0.3)
+            return "ok"
         return "fail"
 
-    if not is_image_valid_bytes(data, args):
-        logging.warning("%s 内容校验失败(非图片): %s", prefix, url)
-        return "fail"
-
-    if save_bytes_atomic(dest_path, data):
-        logging.info("%s 成功: %s", prefix, filename)
-        time.sleep(args.image_sleep + random.random() * 0.3)
-        return "ok"
     return "fail"
 
 
@@ -518,8 +563,8 @@ def process_album(session, title, url, save_root, base_url, args,
         return {"ok": 0, "skipped": 0, "fail": 1}
 
     # ★ imgData 已包含全部图片，无需翻子页
-    all_image_urls = parse_images_from_imgdata(first_html, base_url)
-    total_images = len(all_image_urls)
+    image_items = parse_images_from_imgdata(first_html, base_url)
+    total_images = len(image_items)
 
     logging.info("%s → 从 imgData 解析到 %d 张图", prefix, total_images)
 
@@ -531,14 +576,14 @@ def process_album(session, title, url, save_root, base_url, args,
     os.makedirs(album_dir, exist_ok=True)
 
     results = {"ok": 0, "skipped": 0, "fail": 0}
-    indexed = list(enumerate(all_image_urls, start=1))
+    indexed = list(enumerate(image_items, start=1))
 
     with ThreadPoolExecutor(max_workers=args.image_concurrency,
                             thread_name_prefix="ImageDL") as ex:
         future_map = {
-            ex.submit(download_single_image, session, img_url,
-                      album_dir, args, idx, total_images, url): img_url
-            for idx, img_url in indexed
+            ex.submit(download_single_image, session, cands,
+                      album_dir, args, idx, total_images, url): cands[0]
+            for idx, cands in indexed
         }
         for future in as_completed(future_map):
             try:
@@ -617,6 +662,8 @@ def main():
     session = make_session()
     base_url = find_active_base_url(session, BASE_URLS, args.timeout)
     if base_url:
+        global ACTIVE_BASE_URL
+        ACTIVE_BASE_URL = base_url
         session.headers.update({"Referer": base_url})
     if not base_url:
         logging.critical("所有备用域名均不可用，退出。")

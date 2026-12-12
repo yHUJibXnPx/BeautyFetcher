@@ -67,7 +67,7 @@ DEFAULT_TIMEOUT = 15
 # !!! (新增) FlareSolverr 配置：只用来"借"一次浏览器过 Cloudflare 拿 Cookie，
 # 不是每个请求都走它，所以不会拖慢整体抓取速度。
 USE_FLARESOLVERR = False                                # 改成 False 即可完全关闭，恢复原始行为
-FLARESOLVERR_URL = "http://192.168.255.250:8191/v1"   # 注意必须带 /v1
+FLARESOLVERR_URL = "http://192.168.255.252:8191/v1"   # 注意必须带 /v1
 FLARESOLVERR_MAX_TIMEOUT = 60000                       # 传给 FlareSolverr 浏览器等待上限(ms)
 
 # !!! 核心优化点 1: 大幅降低相册并发数，避免触发 429
