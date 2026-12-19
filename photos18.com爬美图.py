@@ -47,7 +47,7 @@ from requests.adapters import HTTPAdapter
 from requests.exceptions import RequestException
 from bs4 import BeautifulSoup
 import shutil
-
+import threading
 # -------- (新增) 检查 Pillow 库 --------
 try:
     from PIL import Image, ImageFile
@@ -68,7 +68,8 @@ DEFAULT_TIMEOUT = 15
 # 不是每个请求都走它，所以不会拖慢整体抓取速度。
 USE_FLARESOLVERR = False                                # 改成 False 即可完全关闭，恢复原始行为
 FLARESOLVERR_URL = "http://192.168.255.252:8191/v1"   # 注意必须带 /v1
-FLARESOLVERR_MAX_TIMEOUT = 60000                       # 传给 FlareSolverr 浏览器等待上限(ms)
+FLARESOLVERR_SESSION = "photos18"
+FLARESOLVERR_MAX_TIMEOUT = 120000                       # 传给 FlareSolverr 浏览器等待上限(ms)
 
 # !!! 核心优化点 1: 大幅降低相册并发数，避免触发 429
 DEFAULT_CONCURRENCY_ALBUM = 1       # 并发处理相册数量 (强烈推荐 1 或 2)
@@ -87,6 +88,10 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 
 if not PILLOW_AVAILABLE:
     logging.warning("Pillow 库未安装。将跳过严格的图像完整性校验 (请运行: pip install Pillow)")
+
+def looks_like_real_page(html: str) -> bool:
+    """正向校验：列表页有 id="videos"，相册页有 fancybox 图集。"""
+    return ('id="videos"' in html) or ("data-fancybox" in html)
 
 # -------- 辅助函数 --------
 def make_session() -> requests.Session:
@@ -123,7 +128,6 @@ def flaresolverr_get_cookies(target_url: str, timeout_ms: int = FLARESOLVERR_MAX
             json=payload,
             timeout=(timeout_ms / 1000) + 60,  # 本地 HTTP 超时要比 FlareSolverr 内部超时更长一点
         )
-        resp.raise_for_status()
         data = resp.json()
     except RequestException as e:
         logging.error("调用 FlareSolverr 失败: %s", e)
@@ -134,11 +138,15 @@ def flaresolverr_get_cookies(target_url: str, timeout_ms: int = FLARESOLVERR_MAX
         return None
 
     solution = data["solution"]
-    logging.info("FlareSolverr 过盾成功，获得 %d 个 Cookie。", len(solution.get("cookies", [])))
-    return {
-        "cookies": solution.get("cookies", []),
-        "user_agent": solution.get("userAgent"),
-    }
+    cookies = solution.get("cookies", [])
+    html = solution.get("response", "") or ""
+    names = [c.get("name") for c in cookies]
+    logging.info("FlareSolverr 返回: http=%s, cookies=%s, html_len=%d",
+                 solution.get("status"), names, len(html))
+    if not looks_like_real_page(html):
+        logging.error("FlareSolverr 没有拿到真页面，视为过盾失败。")
+        return None
+    return {"cookies": cookies, "user_agent": solution.get("userAgent")}
 
 def apply_flaresolverr_result(session: requests.Session, result: Dict[str, Any]) -> None:
     """
@@ -158,6 +166,47 @@ def apply_flaresolverr_result(session: requests.Session, result: Dict[str, Any])
     if result.get("user_agent"):
         session.headers["User-Agent"] = result["user_agent"]
 
+_fs_lock = threading.Lock()
+_fs_last_refresh = 0.0
+
+def refresh_cf_session(session: requests.Session, max_rounds: int = 5) -> bool:
+    """持锁刷新：失败则退避重试，期间其他线程等待，成功后全部复用。"""
+    global _fs_last_refresh
+    with _fs_lock:
+        if time.time() - _fs_last_refresh < 30:
+            return True
+        for rnd in range(1, max_rounds + 1):
+            result = flaresolverr_get_cookies(BASE_URL)
+            if result:
+                apply_flaresolverr_result(session, result)
+                _fs_last_refresh = time.time()
+                return True
+            wait = min(600, 120 * rnd)
+            logging.warning("过盾失败 (%d/%d)，%d 秒后再试。", rnd, max_rounds, wait)
+            time.sleep(wait)
+        return False
+
+def flaresolverr_fetch_html(url: str) -> Optional[str]:
+    """兜底：Cookie 回灌仍被拒时（比如 TLS 指纹问题），直接用 FlareSolverr 取 HTML。"""
+    try:
+        requests.post(FLARESOLVERR_URL, json={"cmd": "sessions.create", "session": FLARESOLVERR_SESSION}, timeout=30)
+    except RequestException:
+        pass  # 会话已存在或创建失败，下面请求时再看
+    try:
+        r = requests.post(FLARESOLVERR_URL, json={
+            "cmd": "request.get", "url": url, "session": FLARESOLVERR_SESSION,
+            "maxTimeout": FLARESOLVERR_MAX_TIMEOUT,
+        }, timeout=FLARESOLVERR_MAX_TIMEOUT / 1000 + 60)
+        data = r.json()
+    except (RequestException, ValueError) as e:
+        logging.error("FlareSolverr 取页面失败: %s", e)
+        return None
+    html = (data.get("solution") or {}).get("response", "") or ""
+    ok = data.get("status") == "ok" and looks_like_real_page(html)
+    if not ok:
+        logging.error("FlareSolverr 取页面失败: %s | html_len=%d", str(data.get("message"))[:200], len(html))
+    return html if ok else None
+        
 def is_cf_blocked(response: requests.Response) -> bool:
     """标准化的 Cloudflare 拦截检测 (智能兼容文本网页与二进制图片流)"""
     # 1. 状态码属于明确的封锁限制
@@ -195,12 +244,15 @@ def request_text(session: requests.Session, url: str, retries: int, timeout: int
             
             # (新增) 疑似被 Cloudflare 拦截：状态码或页面特征异常，先用 FlareSolverr 刷新 Cookie 再重试
             if USE_FLARESOLVERR and is_cf_blocked(r):
-                logging.warning("疑似被 Cloudflare 拦截 (状态 %s): %s，尝试用 FlareSolverr 刷新 Cookie。",
-                                r.status_code, url)
-                fs_result = flaresolverr_get_cookies(url)
-                if fs_result:
-                    apply_flaresolverr_result(session, fs_result)
-                    continue  # 用新 Cookie 重新发这次请求，不当作失败
+                logging.warning("疑似被 Cloudflare 拦截 (状态 %s): %s", r.status_code, url)
+                if refresh_cf_session(session):
+                    r2 = session.get(url, timeout=timeout, headers={"Referer": BASE_URL})
+                    if not is_cf_blocked(r2):
+                        r2.raise_for_status()
+                        return r2.text
+                html = flaresolverr_fetch_html(url)      # Cookie 不行就直接取页面
+                if html:
+                    return html
             
             r.raise_for_status()
             return r.text
@@ -233,11 +285,8 @@ def request_binary(session: requests.Session, url: str, retries: int, timeout: i
             
             # --- 新增：FlareSolverr 图片过盾逻辑 ---
             if USE_FLARESOLVERR and is_cf_blocked(r):
-                logging.warning("疑似图片请求被 Cloudflare 拦截 (状态 %s, Content-Type: %s): %s，尝试刷新 Cookie。",
-                                r.status_code, r.headers.get("Content-Type", ""), url)
-                fs_result = flaresolverr_get_cookies(url)
-                if fs_result:
-                    apply_flaresolverr_result(session, fs_result)
+                logging.warning("图片请求疑似被拦截 (状态 %s): %s", r.status_code, url)
+                if refresh_cf_session(session):
                     continue
             # ------------------------------------
 
